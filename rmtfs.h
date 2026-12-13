@@ -1,6 +1,7 @@
 #ifndef __RMTFS_H__
 #define __RMTFS_H__
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "qmi_rmtfs.h"
 
@@ -27,6 +28,7 @@ struct rmtfd;
 
 int storage_init(const char *storage_root, bool read_only, bool use_partitions);
 #define SLOT_SUFFIX_LEN	(2 + 1) /* "_a" or "_b", null-terminated */
+bool storage_missing(const char *path, const char *slot_suffix);
 struct rmtfd *storage_open(unsigned node, const char *path, const char *slot_suffix);
 struct rmtfd *storage_get(unsigned node, int caller_id);
 void storage_close(struct rmtfd *rmtfd);
