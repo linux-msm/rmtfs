@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "qmi_rmtfs.h"
@@ -24,6 +25,21 @@
 #define RMTFS_QMI_SERVICE	14
 #define RMTFS_QMI_VERSION	1
 #define RMTFS_QMI_INSTANCE	0
+
+#define PARTITIONS_TIMEOUT_SEC	10
+#define PENDING_POLL_USEC	100000
+#define MAX_PENDING_OPENS	10
+
+struct pending_open {
+	bool used;
+	uint32_t node;
+	uint32_t port;
+	unsigned int txn;
+	char path[256];
+};
+
+static struct pending_open pending_opens[MAX_PENDING_OPENS];
+static time_t partitions_deadline;
 
 static struct rmtfs_mem *rmem;
 static sig_atomic_t sig_int_count;
@@ -52,40 +68,70 @@ static void qmi_result_error(struct rmtfs_qmi_result *result, unsigned error)
 	result->error = error;
 }
 
-static void rmtfs_open(int sock, const struct qrtr_packet *pkt)
+static time_t monotonic_time(void)
 {
-	struct rmtfs_open_resp resp = {};
-	struct rmtfs_open_req req = {};
-	DEFINE_QRTR_PACKET(resp_buf, 256);
-	struct rmtfd *rmtfd;
-	unsigned int txn;
-	ssize_t len;
-	int caller_id = -1;
-	int ret;
+	struct timespec ts;
 
-	ret = qmi_decode_message(&req, &txn, pkt, QMI_REQUEST,
-				 QMI_RMTFS_OPEN, rmtfs_open_req_ei);
-	if (ret < 0) {
-		qmi_result_error(&resp.result, QMI_RMTFS_ERR_MALFORMED_MSG);
-		goto respond;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+
+	return ts.tv_sec;
+}
+
+/* The modem crashes on errors, so give the partitions time to show up */
+static bool rmtfs_defer_open(const struct qrtr_packet *pkt, unsigned int txn, const char *path)
+{
+	struct pending_open *pending;
+	int i;
+
+	if (monotonic_time() >= partitions_deadline || !storage_missing(path, slot_suffix))
+		return false;
+
+	for (i = 0; i < MAX_PENDING_OPENS; i++) {
+		pending = &pending_opens[i];
+		if (pending->used)
+			continue;
+
+		pending->used = true;
+		pending->node = pkt->node;
+		pending->port = pkt->port;
+		pending->txn = txn;
+		snprintf(pending->path, sizeof(pending->path), "%s", path);
+
+		fprintf(stderr, "[RMTFS] waiting for the partition of %s\n", path);
+		return true;
 	}
 
-	rmtfd = storage_open(pkt->node, req.path, slot_suffix);
+	return false;
+}
+
+static void rmtfs_open_respond(int sock, uint32_t node, uint32_t port, unsigned int txn,
+			       const char *path, struct rmtfs_open_resp *resp)
+{
+	DEFINE_QRTR_PACKET(resp_buf, 256);
+	struct rmtfd *rmtfd;
+	int caller_id = -1;
+	ssize_t len;
+	int ret;
+
+	if (resp->result.result == QMI_RMTFS_RESULT_FAILURE)
+		goto respond;
+
+	rmtfd = storage_open(node, path, slot_suffix);
 	if (!rmtfd) {
-		qmi_result_error(&resp.result, QMI_RMTFS_ERR_INTERNAL);
+		qmi_result_error(&resp->result, QMI_RMTFS_ERR_INTERNAL);
 		goto respond;
 	}
 
 	caller_id = storage_get_caller_id(rmtfd);
-	resp.caller_id = caller_id;
-	resp.caller_id_valid = true;
+	resp->caller_id = caller_id;
+	resp->caller_id_valid = true;
 
 respond:
 	dbgprintf("[RMTFS] open %s => %d (%d:%d)\n",
-		  req.path, caller_id, resp.result.result, resp.result.error);
+		  path, caller_id, resp->result.result, resp->result.error);
 
 	len = qmi_encode_message(&resp_buf,
-				 QMI_RESPONSE, QMI_RMTFS_OPEN, txn, &resp,
+				 QMI_RESPONSE, QMI_RMTFS_OPEN, txn, resp,
 				 rmtfs_open_resp_ei);
 	if (len < 0) {
 		fprintf(stderr, "[RMTFS] failed to encode open-response: %s\n",
@@ -93,11 +139,55 @@ respond:
 		return;
 	}
 
-	ret = qrtr_sendto(sock, pkt->node, pkt->port,
-			  resp_buf.data, resp_buf.data_len);
+	ret = qrtr_sendto(sock, node, port, resp_buf.data, resp_buf.data_len);
 	if (ret < 0)
 		fprintf(stderr, "[RMTFS] failed to send open-response: %s\n",
 			strerror(-ret));
+}
+
+/* Returns true if some requests are still waiting */
+static bool rmtfs_handle_pending_opens(int sock)
+{
+	struct pending_open *pending;
+	bool waiting = false;
+	int i;
+
+	for (i = 0; i < MAX_PENDING_OPENS; i++) {
+		struct rmtfs_open_resp resp = {};
+
+		pending = &pending_opens[i];
+		if (!pending->used)
+			continue;
+
+		if (monotonic_time() < partitions_deadline &&
+		    storage_missing(pending->path, slot_suffix)) {
+			waiting = true;
+			continue;
+		}
+
+		pending->used = false;
+		rmtfs_open_respond(sock, pending->node, pending->port, pending->txn,
+				   pending->path, &resp);
+	}
+
+	return waiting;
+}
+
+static void rmtfs_open(int sock, const struct qrtr_packet *pkt)
+{
+	struct rmtfs_open_resp resp = {};
+	struct rmtfs_open_req req = {};
+	unsigned int txn;
+	int ret;
+
+	ret = qmi_decode_message(&req, &txn, pkt, QMI_REQUEST,
+				 QMI_RMTFS_OPEN, rmtfs_open_req_ei);
+	if (ret < 0)
+		qmi_result_error(&resp.result, QMI_RMTFS_ERR_MALFORMED_MSG);
+	else if (rmtfs_defer_open(pkt, txn, req.path))
+		return;
+
+	rmtfs_open_respond(sock, pkt->node, pkt->port, txn, req.path, &resp);
 }
 
 static void rmtfs_close(int sock, const struct qrtr_packet *pkt)
@@ -345,14 +435,28 @@ respond:
 
 static int rmtfs_bye(uint32_t node)
 {
+	int i;
+
 	dbgprintf("[RMTFS] bye from %d\n", node);
+
+	for (i = 0; i < MAX_PENDING_OPENS; i++) {
+		if (pending_opens[i].node == node)
+			pending_opens[i].used = false;
+	}
 
 	return 0;
 }
 
 static int rmtfs_del_client(uint32_t node, uint32_t port)
 {
+	int i;
+
 	dbgprintf("[RMTFS] del_client %d:%d\n", node, port);
+
+	for (i = 0; i < MAX_PENDING_OPENS; i++) {
+		if (pending_opens[i].node == node && pending_opens[i].port == port)
+			pending_opens[i].used = false;
+	}
 
 	return 0;
 }
@@ -425,7 +529,9 @@ static int sig_int_count;
 static int run_rmtfs(int rprocfd)
 {
 	bool sig_int_handled = false;
+	struct timeval tv;
 	int rmtfs_fd;
+	bool waiting;
 	fd_set rfds;
 	char done;
 	int nfds;
@@ -436,6 +542,8 @@ static int run_rmtfs(int rprocfd)
 		fprintf(stderr, "failed to create qrtr socket\n");
 		return rmtfs_fd;
 	}
+
+	memset(pending_opens, 0, sizeof(pending_opens));
 
 	dbgprintf("registering services\n");
 
@@ -460,13 +568,17 @@ static int run_rmtfs(int rprocfd)
 			break;
 		}
 
+		waiting = rmtfs_handle_pending_opens(rmtfs_fd);
+
 		FD_ZERO(&rfds);
 		FD_SET(rmtfs_fd, &rfds);
 		if (rprocfd >= 0)
 			FD_SET(rprocfd, &rfds);
 		nfds = MAX(rmtfs_fd, rprocfd) + 1;
 
-		ret = select(nfds, &rfds, NULL, NULL, NULL);
+		tv.tv_sec = 0;
+		tv.tv_usec = PENDING_POLL_USEC;
+		ret = select(nfds, &rfds, NULL, NULL, waiting ? &tv : NULL);
 		if (ret < 0 && errno != EINTR)
 			break;
 		else if (ret < 0 && errno == EINTR)
@@ -577,6 +689,8 @@ int main(int argc, char **argv)
 		fprintf(stderr, "failed to initialize storage system\n");
 		goto close_rmtfs_mem;
 	}
+
+	partitions_deadline = monotonic_time() + PARTITIONS_TIMEOUT_SEC;
 
 	do {
 		ret = run_rmtfs(rprocfd);

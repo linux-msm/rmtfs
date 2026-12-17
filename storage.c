@@ -2,6 +2,7 @@
 #include <sys/types.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,6 +108,31 @@ static int fd_open(struct rmtfd *rmtfd, const char *fspath, const struct partiti
 	}
 
 	return 0;
+}
+
+/* Check if path belongs to a known partition whose device doesn't exist */
+bool storage_missing(const char *path, const char *slot_suffix)
+{
+	const struct partition *part;
+	char fspath[PATH_MAX];
+
+	if (!storage_use_partitions)
+		return false;
+
+	for (part = partition_table; part->path; part++) {
+		if (strcmp(part->path, path) == 0)
+			break;
+	}
+	if (!part->path)
+		return false;
+
+	snprintf(fspath, sizeof(fspath), "%s/%s", storage_dir, part->partlabel);
+	if (access(fspath, F_OK) == 0 || errno != ENOENT)
+		return false;
+
+	snprintf(fspath, sizeof(fspath), "%s/%s%s", storage_dir, part->partlabel, slot_suffix);
+
+	return access(fspath, F_OK) < 0 && errno == ENOENT;
 }
 
 struct rmtfd *storage_open(unsigned node, const char *path, const char *slot_suffix)
